@@ -257,11 +257,17 @@ router.post('/check-username', async (req, res) => {
   }
 });
 
-router.post('/complete-setup', async (req, res) => {
+router.post('/complete-setup', verifyToken, async (req, res) => {
   try {
-    const { firebaseUid, username, password } = req.body;
-    if (!firebaseUid || !username || !password) {
-      return res.status(400).json({ success: false, message: 'firebaseUid, username and password are required' });
+    // The account comes from the verified token; a body uid may only repeat it.
+    const firebaseUid = String(req.user.uid);
+    const { username, password } = req.body || {};
+    const bodyUid = String(req.body?.firebaseUid || '').trim();
+    if (bodyUid && bodyUid !== firebaseUid) {
+      return res.status(403).json({ success: false, message: 'Not allowed to set up another account' });
+    }
+    if (!username || !password) {
+      return res.status(400).json({ success: false, message: 'username and password are required' });
     }
 
     if (!validateUsername(username)) {

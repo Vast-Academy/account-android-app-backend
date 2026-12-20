@@ -236,39 +236,36 @@ router.post('/sync-profile', verifyToken, async (req, res) => {
   }
 });
 
+// Finds one person by their FULL username (optional leading @) or FULL email.
+// No partial matching, so the user list cannot be browsed; email and phone are
+// never returned (whoever searched by email already knows it).
+const escapeRegex = value => String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 router.post('/search', verifyToken, async (req, res) => {
   try {
-    const query = String(req.body?.query || '').trim().toLowerCase();
+    const raw = String(req.body?.query || '').trim().toLowerCase();
+    const query = raw.startsWith('@') ? raw.slice(1) : raw;
     if (!query) {
       return res.status(400).json({ success: false, message: 'query parameter is required and must be a non-empty string' });
     }
 
-    const users = await User.find({
-      $or: [
-        { searchableTerms: { $regex: query, $options: 'i' } },
-        { username: { $regex: query, $options: 'i' } },
-        { displayName: { $regex: query, $options: 'i' } },
-      ],
-    })
-      .select('firebaseUid username displayName photoURL mobile email privacy appInstallState')
-      .limit(20)
+    const exact = new RegExp(`^${escapeRegex(query)}$`, 'i');
+    const filter = query.includes('@') ? { email: exact } : { username: query };
+    const users = await User.find(filter)
+      .select('firebaseUid username displayName photoURL occupation privacy appInstallState')
+      .limit(1)
       .lean();
 
-    const sanitizedUsers = users.map(user => {
-      const result = {
+    const sanitizedUsers = users
+      .filter(user => user.firebaseUid !== req.user.uid)
+      .map(user => ({
         id: user._id,
         firebaseUid: user.firebaseUid,
         username: user.username,
         displayName: user.displayName,
-        photoURL: user.photoURL,
-        email: user.email,
+        photoURL: user.privacy?.profilePhotoVisible === false ? null : user.photoURL,
+        occupation: user.occupation || null,
         appInstallState: user.appInstallState || 'installed',
-      };
-      if (user.privacy?.phoneNumberVisible !== false) {
-        result.mobile = user.mobile;
-      }
-      return result;
-    });
+      }));
 
     return res.status(200).json({ success: true, users: sanitizedUsers });
   } catch (error) {

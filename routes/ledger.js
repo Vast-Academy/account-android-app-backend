@@ -1,12 +1,12 @@
 const express = require('express');
 const router = express.Router();
-const admin = require('../config/firebase');
 const User = require('../models/User');
 const { verifyToken } = require('../middleware/authMiddleware');
 const {
-  isInvalidFcmTokenError,
-  markUserAsUninstalled,
-} = require('../services/fcmTokenState');
+  acceptDelivery,
+  dispatchOne,
+  eventKey,
+} = require('../services/deliveryService');
 
 const normalizeOp = (value) => {
   return value === 'delete' || value === 'update' ? value : 'create';
@@ -121,22 +121,28 @@ router.post('/sync', verifyToken, async (req, res) => {
       });
     }
 
+    const receiverId = String(receiver.firebaseUid || '').trim();
+    if (!receiverId) {
+      return res.status(404).json({
+        success: false,
+        message: 'Receiver not found',
+      });
+    }
+
     const sender = await User.findOne({ firebaseUid: String(sourceUserId) })
       .select('displayName username mobile mobileNormalized')
       .lean();
-
-    if (!receiver.fcmToken) {
-      return res.status(200).json({
-        success: true,
-        queued: true,
-        message: 'Receiver has no FCM token',
-      });
-    }
 
     const senderTitle = String(sender?.displayName || sender?.username || 'Contact');
     const sourceUserPhone = String(
       sender?.mobileNormalized || sender?.mobile || ''
     ).trim();
+    const resolvedTimestamp = Number(timestamp || Date.now()) || Date.now();
+    const resolvedIdempotencyKey = String(
+      idempotencyKey || `ledger:${String(sourceUserId)}:${String(originTxnId)}:${String(opValue)}`
+    );
+    const messageId = eventKey(String(sourceUserId), resolvedIdempotencyKey);
+    const conversationId = [String(sourceUserId), receiverId].sort().join('_');
 
     const eventData = {
       type: 'ledger_event',
@@ -146,17 +152,19 @@ router.post('/sync', verifyToken, async (req, res) => {
       sourceUserName: senderTitle,
       sourceUserPhone,
       peerUserId: String(peerUserId),
+      receiverId,
       entryType: String(entryTypeValue),
       amount: String(amountValue),
       note: String(note || ''),
       editHistory: String(normalizedEditHistoryJson || ''),
       editHistoryJson: String(normalizedEditHistoryJson || ''),
-      timestamp: String(Number(timestamp || Date.now())),
-      idempotencyKey: String(
-        idempotencyKey || `ledger:${String(sourceUserId)}:${String(originTxnId)}:${String(opValue)}`
-      ),
+      timestamp: String(resolvedTimestamp),
+      idempotencyKey: resolvedIdempotencyKey,
       version: String(Number(version || 1)),
       contactRecordId: String(contactRecordId || ''),
+      eventId: messageId,
+      notifVersion: 'v3',
+      syncMode: String(req.body?.syncMode || ''),
     };
 
     const amountLabel = 'Rs ' + Number(amountValue).toLocaleString('en-IN');
@@ -165,34 +173,42 @@ router.post('/sync', verifyToken, async (req, res) => {
       ? `${senderTitle} recorded ${amountLabel} (${entryTypeValue}) - ${noteText}`
       : `${senderTitle} recorded ${amountLabel} (${entryTypeValue})`;
 
+    await acceptDelivery({
+      messageId,
+      conversationId,
+      senderId: String(sourceUserId),
+      receiverId,
+      messageText: bodyText,
+      messageTimestamp: resolvedTimestamp,
+      kind: 'ledger',
+      contentKey: `${opValue}:${entryTypeValue}`,
+      payload: eventData,
+    });
+
+    const dispatch = {};
     try {
-      await admin.messaging().send({
-        token: receiver.fcmToken,
-        data: eventData,
-        notification: {
-          title: senderTitle,
-          body: bodyText,
-        },
-        android: {
-          priority: 'high',
-        },
+      await dispatchOne(messageId, {
+        receiverToken: receiver.fcmToken || null,
+        result: dispatch,
       });
-    } catch (pushError) {
-      if (isInvalidFcmTokenError(pushError)) {
-        await markUserAsUninstalled(receiver.firebaseUid, pushError);
-      }
-      throw pushError;
+    } catch (_) {
+      // Inbox remains durable for /api/messages/inbox recovery.
     }
 
+    const delivered = Boolean(dispatch.pushed);
     return res.status(200).json({
       success: true,
-      delivered: true,
+      delivered,
+      queued: !delivered,
+      durable: true,
+      eventId: messageId,
     });
   } catch (error) {
     console.error('Ledger sync error:', error.message);
-    return res.status(500).json({
+    return res.status(error.statusCode || 500).json({
       success: false,
       error: error.message,
+      message: error.statusCode ? error.message : 'Ledger sync failed',
     });
   }
 });
