@@ -64,6 +64,8 @@ router.post('/sync', verifyToken, async (req, res) => {
       contactRecordId,
       editHistory,
       editHistoryJson,
+      mediaId,
+      mediaMimeType,
     } = req.body || {};
 
     if (!sourceUserId) {
@@ -165,6 +167,8 @@ router.post('/sync', verifyToken, async (req, res) => {
       eventId: messageId,
       notifVersion: 'v3',
       syncMode: String(req.body?.syncMode || ''),
+      mediaId: String(mediaId || '').trim(),
+      mediaMimeType: String(mediaMimeType || '').trim(),
     };
 
     const amountLabel = 'Rs ' + Number(amountValue).toLocaleString('en-IN');

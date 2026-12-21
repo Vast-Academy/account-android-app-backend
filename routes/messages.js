@@ -3,6 +3,7 @@ const {randomUUID} = require('crypto');
 const router = express.Router();
 const User = require('../models/User');
 const Delivery = require('../models/MessageDelivery');
+const MediaBlob = require('../models/MediaBlob');
 const {verifyToken} = require('../middleware/authMiddleware');
 const {acceptDelivery, advanceStatus, dispatchOne, deliveryPayload, relayReceipt, fail} = require('../services/deliveryService');
 const respondError = (res, error) => res.status(error.statusCode || 500).json({
@@ -11,11 +12,32 @@ const respondError = (res, error) => res.status(error.statusCode || 500).json({
 router.post('/send', verifyToken, async (req, res) => {
   try {
     const senderId = String(req.user.uid);
-    const {conversationId, receiverId, messageId, messageText, timestamp} = req.body || {};
+    const {
+      conversationId,
+      receiverId,
+      messageId,
+      messageText,
+      timestamp,
+      messageType = 'text',
+      mediaId = '',
+      mediaMimeType = '',
+      mediaDurationMs = 0,
+      mediaSizeBytes = 0,
+    } = req.body || {};
+    const normalizedType = ['image', 'voice'].includes(String(messageType || '').toLowerCase())
+      ? String(messageType).toLowerCase()
+      : 'text';
+    const cleanMediaId = typeof mediaId === 'string' ? mediaId.trim() : '';
+    const rawText = typeof messageText === 'string' ? messageText.trim() : '';
+    const resolvedText =
+      rawText ||
+      (normalizedType === 'voice' ? 'Voice message' : normalizedType === 'image' ? 'Photo' : '');
+
     if (typeof messageId !== 'string' || !messageId.trim() || messageId.length > 250 ||
         typeof receiverId !== 'string' || receiverId === senderId ||
         conversationId !== [senderId, receiverId].sort().join('_') ||
-        typeof messageText !== 'string' || !messageText.trim() || messageText.length > 4000 ||
+        !resolvedText || resolvedText.length > 4000 ||
+        (normalizedType !== 'text' && !cleanMediaId) ||
         !Number.isSafeInteger(Number(timestamp)) || Number(timestamp) <= 0) {
       throw fail(400, 'Invalid message identity, content or timestamp');
     }
@@ -28,14 +50,18 @@ router.post('/send', verifyToken, async (req, res) => {
     if (!receiver) throw fail(404, 'Receiver not found');
     const payload = {
       type: 'chat_message', messageId, conversationId, senderId, receiverId,
-      messageText: messageText.trim(), messageType: String(req.body.messageType || 'text'),
+      messageText: resolvedText, messageType: normalizedType,
+      mediaId: cleanMediaId,
+      mediaMimeType: String(mediaMimeType || ''),
+      mediaDurationMs: String(Number(mediaDurationMs) || 0),
+      mediaSizeBytes: String(Number(mediaSizeBytes) || 0),
       timestamp: String(timestamp), senderName: sender?.displayName || sender?.username || 'Contact',
       senderPhone: String(sender?.mobileNormalized || sender?.mobile || ''),
       contactRecordId: String(req.body.contactRecordId || ''), eventId: messageId, notifVersion: 'v3',
     };
     const row = await acceptDelivery({messageId, conversationId, senderId, receiverId,
       messageText: payload.messageText, messageTimestamp: Number(timestamp), kind: 'chat',
-      contentKey: payload.messageType, payload});
+      contentKey: `${payload.messageType}:${cleanMediaId}`, payload});
     const dispatch = {};
     // Await immediate dispatch; a separate durable worker owns retries.
     try {
@@ -97,7 +123,19 @@ router.post('/delete-for-everyone', verifyToken, async (req, res) => {
     const receiver = await User.findOne({firebaseUid: receiverId}).select('firebaseUid fcmToken').lean();
     if (!receiver) throw fail(404, 'Receiver not found');
 
-    // Remove pending chat deliveries so an offline receiver never receives deleted messages later.
+    // Remove pending chat deliveries and unconsumed media blobs so an offline receiver never receives deleted messages later.
+    const pendingRows = await Delivery.find({
+      kind: 'chat',
+      senderId,
+      conversationId,
+      messageId: {$in: cleanIds},
+    }).select('payload.mediaId').lean();
+    const pendingMediaIds = pendingRows
+      .map(item => String(item?.payload?.mediaId || '').trim())
+      .filter(Boolean);
+    if (pendingMediaIds.length > 0) {
+      await MediaBlob.deleteMany({senderId, mediaId: {$in: pendingMediaIds}});
+    }
     await Delivery.deleteMany({kind: 'chat', senderId, conversationId, messageId: {$in: cleanIds}});
 
     const eventId = `del_${randomUUID()}`;

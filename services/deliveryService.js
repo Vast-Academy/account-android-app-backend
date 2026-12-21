@@ -1,8 +1,12 @@
 const {createHash, randomUUID} = require('node:crypto');
 const Delivery = require('../models/MessageDelivery');
+const MediaBlob = require('../models/MediaBlob');
 const User = require('../models/User');
 const admin = require('../config/firebase');
 const {isInvalidFcmTokenError} = require('./fcmTokenState');
+
+const FIVE_DAYS_MS = 5 * 24 * 60 * 60 * 1000;
+const READ_STUB_TTL_MS = 48 * 60 * 60 * 1000;
 
 const pendingStatuses = ['accepted', 'pushed', 'failed'];
 // Re-push stops here (~25 min of backoff); the row stays pending, so the
@@ -33,7 +37,8 @@ async function acceptDelivery(input) {
         senderId: input.senderId, receiverId: input.receiverId,
         messageText: input.messageText || '', messageTimestamp: input.messageTimestamp,
         kind: input.kind, payload: input.payload, payloadHash,
-        status: 'accepted', nextPushAt: new Date(), expiresAt: null,
+        status: 'accepted', nextPushAt: new Date(),
+        expiresAt: new Date(Date.now() + FIVE_DAYS_MS),
         createdAt: new Date(), updatedAt: new Date(),
       },
     }, {upsert: true, new: true, runValidators: true, timestamps: false});
@@ -51,7 +56,12 @@ async function acceptDelivery(input) {
   // Upgrade still-existing legacy records without resetting their status.
   if (!row.payloadHash) {
     await Delivery.updateOne({_id: row._id, payloadHash: {$in: ['', null]}}, {
-      $set: {payloadHash, payload: input.payload, kind: input.kind, expiresAt: null},
+      $set: {
+        payloadHash,
+        payload: input.payload,
+        kind: input.kind,
+        expiresAt: row.expiresAt || new Date(Date.now() + FIVE_DAYS_MS),
+      },
     });
   }
   return row;
@@ -60,11 +70,36 @@ async function acceptDelivery(input) {
 async function advanceStatus(messageId, receiverId, status) {
   if (!['delivered', 'read'].includes(status)) throw fail(400, 'Invalid receipt status');
   const now = new Date();
-  const update = {status, expiresAt: null, lastError: null, leaseId: null, leaseUntil: null};
-  if (status === 'read') update.readAt = now;
+  const existing = await Delivery.findOne({messageId, receiverId}).lean();
+  if (!existing) throw fail(404, 'Delivery not found for this receiver');
+
+  const linkedMediaId = String(existing?.payload?.mediaId || '').trim();
+  const update = {
+    status,
+    lastError: null,
+    leaseId: null,
+    leaseUntil: null,
+  };
+  if (status === 'delivered') {
+    // Purge message content & media immediately on delivery; keep only a lightweight status stub for read receipts.
+    update.messageText = '';
+    update.payload = null;
+    update.expiresAt = new Date(Date.now() + READ_STUB_TTL_MS);
+  } else {
+    update.messageText = '';
+    update.payload = null;
+    update.readAt = now;
+    update.expiresAt = new Date(Date.now() + READ_STUB_TTL_MS);
+  }
+
   await Delivery.updateOne({messageId, receiverId, status: {$in: statusPredecessors[status]}}, {$set: update});
   await Delivery.updateOne({messageId, receiverId, deliveredAt: null,
     status: {$in: ['delivered', 'read']}}, {$set: {deliveredAt: now}});
+
+  if (linkedMediaId) {
+    await MediaBlob.deleteOne({mediaId: linkedMediaId, receiverId}).catch(() => {});
+  }
+
   const row = await Delivery.findOne({messageId, receiverId}).lean();
   if (!row) throw fail(404, 'Delivery not found for this receiver');
   return row;
@@ -129,7 +164,8 @@ async function dispatchOne(messageId, options = {}) {
   const retryMs = Math.min(300000, 10000 * 2 ** Math.min(Number(row.retryCount || 0), 5));
   // Never overwrite an acknowledgement that arrived while FCM was in flight.
   const state = {leaseId: null, leaseUntil: null, lastError,
-    nextPushAt: new Date(Date.now() + retryMs), expiresAt: null};
+    nextPushAt: new Date(Date.now() + retryMs),
+    expiresAt: row.expiresAt || new Date(Date.now() + FIVE_DAYS_MS)};
   if (pushed) state.status = 'pushed';
   await Delivery.updateOne({_id: row._id, leaseId, status: {$in: pendingStatuses}}, {
     $set: state, $inc: {retryCount: 1},

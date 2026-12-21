@@ -71,8 +71,8 @@ const messageDeliverySchema = new mongoose.Schema(
   }
 );
 
-// No automatic expiry for new deliveries. Retention requires an explicit,
-// separately reviewed policy; FCM acceptance is never permission to delete.
+// Universal retention: undelivered rows expire in 5 days; delivered content
+// is purged immediately while status stubs expire within 48h or on read.
 messageDeliverySchema.index({expiresAt: 1}, {expireAfterSeconds: 0});
 messageDeliverySchema.index({conversationId: 1, messageTimestamp: 1});
 messageDeliverySchema.index({receiverId: 1, status: 1, _id: 1});
