@@ -1,4 +1,5 @@
 const express = require('express');
+const {randomUUID} = require('crypto');
 const router = express.Router();
 const User = require('../models/User');
 const Delivery = require('../models/MessageDelivery');
@@ -82,6 +83,56 @@ router.post('/statuses', verifyToken, async (req, res) => {
     return res.json({success: true, statuses: rows});
   } catch (error) { return respondError(res, error); }
 });
+router.post('/delete-for-everyone', verifyToken, async (req, res) => {
+  try {
+    const senderId = String(req.user.uid);
+    const {conversationId, receiverId, messageIds} = req.body || {};
+    if (typeof receiverId !== 'string' || !receiverId || receiverId === senderId ||
+        conversationId !== [senderId, receiverId].sort().join('_') ||
+        !Array.isArray(messageIds) || messageIds.length === 0 || messageIds.length > 100 ||
+        messageIds.some(id => typeof id !== 'string' || !id.trim() || id.length > 250)) {
+      throw fail(400, 'Invalid delete-for-everyone request');
+    }
+    const cleanIds = [...new Set(messageIds.map(id => id.trim()))];
+    const receiver = await User.findOne({firebaseUid: receiverId}).select('firebaseUid fcmToken').lean();
+    if (!receiver) throw fail(404, 'Receiver not found');
+
+    // Remove pending chat deliveries so an offline receiver never receives deleted messages later.
+    await Delivery.deleteMany({kind: 'chat', senderId, conversationId, messageId: {$in: cleanIds}});
+
+    const eventId = `del_${randomUUID()}`;
+    const payload = {
+      type: 'chat_delete',
+      eventId,
+      conversationId,
+      senderId,
+      receiverId,
+      messageIds: JSON.stringify(cleanIds),
+      timestamp: String(Date.now()),
+    };
+    const row = await acceptDelivery({
+      messageId: eventId,
+      conversationId,
+      senderId,
+      receiverId,
+      messageText: '',
+      messageTimestamp: Date.now(),
+      kind: 'chat_delete',
+      contentKey: 'chat_delete',
+      payload,
+    });
+    const dispatch = {};
+    try {
+      await dispatchOne(eventId, {receiverToken: receiver.fcmToken || null, result: dispatch});
+    } catch (_) { /* inbox remains durable */ }
+    return res.json({
+      success: true,
+      eventId,
+      deletedCount: cleanIds.length,
+      status: dispatch.pushed ? 'pushed' : row.status,
+    });
+  } catch (error) { return respondError(res, error); }
+});
 // Compatibility endpoint for older installed clients.
 router.get('/pending-sync', verifyToken, async (req, res) => {
   try {
@@ -89,7 +140,7 @@ router.get('/pending-sync', verifyToken, async (req, res) => {
     if (!conversationId) throw fail(400, 'conversationId required');
     const limit = Math.min(200, Math.max(1, Number(req.query.limit) || 100));
     const rows = await Delivery.find({conversationId, receiverId: req.user.uid,
-      kind: {$ne: 'ledger'}, messageTimestamp: {$gt: Math.max(0, Number(req.query.sinceTimestamp) || 0)},
+      kind: {$nin: ['ledger', 'chat_delete']}, messageTimestamp: {$gt: Math.max(0, Number(req.query.sinceTimestamp) || 0)},
     }).sort({messageTimestamp: 1, _id: 1}).limit(limit).lean();
     return res.json({success: true, messages: rows.map(row => ({
       ...deliveryPayload(row), receiverId: row.receiverId,

@@ -33,7 +33,7 @@ const messageDeliverySchema = new mongoose.Schema(
       default: 0,
       index: true,
     },
-    kind: {type: String, enum: ['chat', 'ledger'], default: 'chat'},
+    kind: {type: String, enum: ['chat', 'ledger', 'chat_delete'], default: 'chat'},
     payload: {type: mongoose.Schema.Types.Mixed, default: null},
     payloadHash: {type: String, default: ''},
     nextPushAt: {type: Date, default: Date.now},
