@@ -10,7 +10,9 @@ const userSchema = new mongoose.Schema({
   email: {
     type: String,
     required: true,
-    unique: true
+    unique: true,
+    lowercase: true,
+    trim: true
   },
   displayName: {
     type: String,
@@ -175,5 +177,8 @@ userSchema.index(
   { fcmToken: 1 },
   { partialFilterExpression: { fcmToken: { $type: 'string', $gt: '' } } }
 );
+
+// Fast lookup for expired reclaimable phone ownership cleanup.
+userSchema.index({ phoneOwnershipState: 1, phoneReleaseAfter: 1 });
 
 module.exports = mongoose.model('User', userSchema);

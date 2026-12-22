@@ -85,6 +85,40 @@ router.post('/delivery-receipt', verifyToken, async (req, res) => {
     return res.json({success: true, status: row.status});
   } catch (error) { return respondError(res, error); }
 });
+router.post('/delivery-receipts/batch', verifyToken, async (req, res) => {
+  try {
+    const receipts = req.body?.receipts;
+    if (!Array.isArray(receipts) || receipts.length === 0 || receipts.length > 50) {
+      throw fail(400, '1 to 50 receipts required');
+    }
+    const senderTokenCache = new Map();
+    const results = [];
+    for (const item of receipts) {
+      const messageId = typeof item?.messageId === 'string' ? item.messageId.trim() : '';
+      const status = typeof item?.status === 'string' ? item.status.trim() : '';
+      if (!messageId || !['delivered', 'read'].includes(status)) {
+        results.push({messageId, status, ok: false, code: 400});
+        continue;
+      }
+      try {
+        const row = await advanceStatus(messageId, req.user.uid, status);
+        if (row._statusChanged !== false) {
+          let senderToken = senderTokenCache.get(row.senderId);
+          if (senderToken === undefined) {
+            const sender = await User.findOne({firebaseUid: row.senderId}).select('fcmToken').lean();
+            senderToken = sender?.fcmToken || null;
+            senderTokenCache.set(row.senderId, senderToken);
+          }
+          await relayReceipt(row, {senderToken});
+        }
+        results.push({messageId, status: row.status, ok: true, code: 200});
+      } catch (err) {
+        results.push({messageId, status, ok: false, code: Number(err?.status || 500)});
+      }
+    }
+    return res.json({success: true, results});
+  } catch (error) { return respondError(res, error); }
+});
 // Each pass starts at the oldest unacknowledged row. Late commits are therefore
 // recoverable even if an earlier pass already advanced beyond their ObjectId.
 router.get('/inbox', verifyToken, async (req, res) => {

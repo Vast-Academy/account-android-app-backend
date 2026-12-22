@@ -19,9 +19,11 @@ const connectDB = async () => {
         return conn;
       })
       .catch(error => {
-        connectPromise = null;
         console.error('MongoDB Connection Error:', error.message);
         throw error;
+      })
+      .finally(() => {
+        connectPromise = null;
       });
   }
   return connectPromise;

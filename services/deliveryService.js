@@ -187,11 +187,15 @@ async function dispatchBatch({limit = 50, budgetMs = DISPATCH_BUDGET_MS} = {}) {
   return {count};
 }
 
-async function relayReceipt(row) {
-  const sender = await User.findOne({firebaseUid: row.senderId}).select('fcmToken').lean();
-  if (!sender?.fcmToken) return;
+async function relayReceipt(row, options = {}) {
+  let token = options.senderToken;
+  if (token === undefined) {
+    const sender = await User.findOne({firebaseUid: row.senderId}).select('fcmToken').lean();
+    token = sender?.fcmToken || null;
+  }
+  if (!token) return;
   try {
-    await admin.messaging().send({token: sender.fcmToken, data: {
+    await admin.messaging().send({token, data: {
       type: 'delivery_receipt', messageId: row.messageId, status: row.status,
       conversationId: row.conversationId, receiverId: row.senderId,
       eventId: `${row.messageId}:${row.status}`, notifVersion: 'v3',

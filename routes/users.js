@@ -137,19 +137,22 @@ router.post('/sync-profile', verifyToken, async (req, res) => {
       privacy,
     } = req.body || {};
 
-    let user = await User.findOne({ firebaseUid });
-
     const incomingUsername = String(username || '').trim().toLowerCase();
-    if (incomingUsername) {
-      if (!/^[a-zA-Z0-9._-]+$/.test(incomingUsername)) {
-        return res.status(400).json({
-          success: false,
-          message: 'Username can only contain letters, numbers, dots, hyphens, and underscores',
-        });
-      }
+    if (incomingUsername && !/^[a-zA-Z0-9._-]+$/.test(incomingUsername)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Username can only contain letters, numbers, dots, hyphens, and underscores',
+      });
+    }
 
-      const existingUser = await User.findOne({ username: incomingUsername });
-      if (existingUser && existingUser.firebaseUid !== firebaseUid) {
+    const [existingProfile, existingUsernameOwner] = await Promise.all([
+      User.findOne({ firebaseUid }).lean(),
+      incomingUsername ? User.findOne({ username: incomingUsername }).select('firebaseUid').lean() : null,
+    ]);
+    let user = existingProfile;
+
+    if (incomingUsername) {
+      if (existingUsernameOwner && existingUsernameOwner.firebaseUid !== firebaseUid) {
         return res.status(400).json({ success: false, message: 'Username already taken' });
       }
 
@@ -169,6 +172,7 @@ router.post('/sync-profile', verifyToken, async (req, res) => {
       }
     }
 
+    const normalizedEmail = email !== undefined ? String(email || '').trim().toLowerCase() : undefined;
     const update = {
       displayName,
       mobile: nextFullPhone || undefined,
@@ -176,9 +180,9 @@ router.post('/sync-profile', verifyToken, async (req, res) => {
       phoneOwnershipState: nextNormalized ? 'active' : 'released',
       phoneReclaimMarkedAt: null,
       phoneReleaseAfter: null,
-      email,
+      ...(normalizedEmail ? { email: normalizedEmail } : {}),
       photoURL,
-      privacy: privacy || {
+      privacy: privacy || user?.privacy || {
         phoneNumberVisible: true,
         lastSeenVisible: true,
         profilePhotoVisible: true,
@@ -210,15 +214,13 @@ router.post('/sync-profile', verifyToken, async (req, res) => {
       update.username = incomingUsername;
     }
 
+    update.searchableTerms = searchableTerms || generateSearchTerms({ ...(user || {}), ...update });
+
     user = await User.findOneAndUpdate(
       { firebaseUid },
       { $set: update },
       { new: true, upsert: true }
     );
-
-    const finalSearchableTerms = searchableTerms || generateSearchTerms(user);
-    user.searchableTerms = finalSearchableTerms;
-    await user.save();
 
     await syncPhoneLinks(firebaseUid, nextFullPhone, prevNormalized);
 
@@ -239,7 +241,6 @@ router.post('/sync-profile', verifyToken, async (req, res) => {
 // Finds one person by their FULL username (optional leading @) or FULL email.
 // No partial matching, so the user list cannot be browsed; email and phone are
 // never returned (whoever searched by email already knows it).
-const escapeRegex = value => String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 router.post('/search', verifyToken, async (req, res) => {
   try {
     const raw = String(req.body?.query || '').trim().toLowerCase();
@@ -248,8 +249,7 @@ router.post('/search', verifyToken, async (req, res) => {
       return res.status(400).json({ success: false, message: 'query parameter is required and must be a non-empty string' });
     }
 
-    const exact = new RegExp(`^${escapeRegex(query)}$`, 'i');
-    const filter = query.includes('@') ? { email: exact } : { username: query };
+    const filter = query.includes('@') ? { email: query } : { username: query };
     const users = await User.find(filter)
       .select('firebaseUid username displayName photoURL occupation privacy appInstallState')
       .limit(1)

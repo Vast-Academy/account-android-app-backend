@@ -146,45 +146,71 @@ const releaseExpiredPhoneOwnerships = async (options = {}) => {
   }
 
   const users = await User.find(query)
-    .limit(Math.max(1, Number(limit || 100) || 100));
+    .limit(Math.max(1, Number(limit || 100) || 100))
+    .lean();
 
-  let released = 0;
-  const releasedAt = now instanceof Date ? now : new Date(now);
-
-  for (const user of users) {
-    const firebaseUid = String(user?.firebaseUid || '').trim();
-    const phoneNormalized = String(user?.mobileNormalized || '').trim();
-    if (!firebaseUid) {
-      continue;
-    }
-
-    if (phoneNormalized) {
-      await PhoneLink.updateMany(
-        {
-          userId: firebaseUid,
-          phoneNormalized,
-          isCurrent: true,
-        },
-        {
-          $set: {
-            isCurrent: false,
-            validTo: releasedAt,
-          },
-        },
-      );
-    }
-
-    user.mobile = null;
-    user.mobileNormalized = null;
-    user.phoneOwnershipState = 'released';
-    user.setupComplete = false;
-    clearPhoneReclaimWindow(user);
-    user.searchableTerms = buildSearchableTerms(user);
-    await user.save();
-    released += 1;
+  if (!users.length) {
+    return 0;
   }
 
-  return released;
+  const releasedAt = now instanceof Date ? now : new Date(now);
+  const validUsers = users.filter(u => String(u?.firebaseUid || '').trim());
+  if (!validUsers.length) {
+    return 0;
+  }
+
+  const uids = [];
+  const phones = [];
+  const bulkOps = [];
+
+  for (const user of validUsers) {
+    const firebaseUid = String(user.firebaseUid).trim();
+    const phoneNormalized = String(user.mobileNormalized || '').trim();
+    uids.push(firebaseUid);
+    if (phoneNormalized) {
+      phones.push(phoneNormalized);
+    }
+    const nextSearchableTerms = buildSearchableTerms({
+      ...user,
+      mobile: null,
+      mobileNormalized: null,
+    });
+    bulkOps.push({
+      updateOne: {
+        filter: { _id: user._id },
+        update: {
+          $set: {
+            mobile: null,
+            mobileNormalized: null,
+            phoneOwnershipState: 'released',
+            setupComplete: false,
+            phoneReclaimMarkedAt: null,
+            phoneReleaseAfter: null,
+            searchableTerms: nextSearchableTerms,
+          },
+        },
+      },
+    });
+  }
+
+  if (phones.length > 0) {
+    await PhoneLink.updateMany(
+      {
+        userId: { $in: uids },
+        phoneNormalized: { $in: [...new Set(phones)] },
+        isCurrent: true,
+      },
+      {
+        $set: {
+          isCurrent: false,
+          validTo: releasedAt,
+        },
+      },
+    );
+  }
+
+  await User.bulkWrite(bulkOps, { ordered: false });
+  return bulkOps.length;
 };
 
 const markTokenAuditResult = async (userId, options = {}) => {
