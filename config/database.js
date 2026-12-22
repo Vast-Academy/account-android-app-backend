@@ -1,17 +1,30 @@
 const mongoose = require('mongoose');
 
+let connectPromise = null;
+
 const connectDB = async () => {
-  try {
-    await mongoose.connect(process.env.MONGODB_URI, {
-      serverSelectionTimeoutMS: 15000,
-      connectTimeoutMS: 15000,
-      socketTimeoutMS: 30000,
-    });
-    console.log('MongoDB Connected Successfully');
-  } catch (error) {
-    console.error('MongoDB Connection Error:', error.message);
-    process.exit(1);
+  if (mongoose.connection.readyState === 1) {
+    return mongoose.connection;
   }
+  if (!connectPromise) {
+    connectPromise = mongoose
+      .connect(process.env.MONGODB_URI, {
+        maxPoolSize: 10,
+        serverSelectionTimeoutMS: 15000,
+        connectTimeoutMS: 15000,
+        socketTimeoutMS: 30000,
+      })
+      .then(conn => {
+        console.log('MongoDB Connected Successfully');
+        return conn;
+      })
+      .catch(error => {
+        connectPromise = null;
+        console.error('MongoDB Connection Error:', error.message);
+        throw error;
+      });
+  }
+  return connectPromise;
 };
 
 module.exports = connectDB;

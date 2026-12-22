@@ -79,7 +79,9 @@ router.post('/delivery-receipt', verifyToken, async (req, res) => {
     const {messageId, status} = req.body || {};
     if (typeof messageId !== 'string') throw fail(400, 'messageId required');
     const row = await advanceStatus(messageId, req.user.uid, status);
-    await relayReceipt(row);
+    if (row._statusChanged !== false) {
+      await relayReceipt(row);
+    }
     return res.json({success: true, status: row.status});
   } catch (error) { return respondError(res, error); }
 });
@@ -178,6 +180,7 @@ router.get('/pending-sync', verifyToken, async (req, res) => {
     if (!conversationId) throw fail(400, 'conversationId required');
     const limit = Math.min(200, Math.max(1, Number(req.query.limit) || 100));
     const rows = await Delivery.find({conversationId, receiverId: req.user.uid,
+      status: {$in: ['accepted', 'pushed', 'failed']},
       kind: {$nin: ['ledger', 'chat_delete']}, messageTimestamp: {$gt: Math.max(0, Number(req.query.sinceTimestamp) || 0)},
     }).sort({messageTimestamp: 1, _id: 1}).limit(limit).lean();
     return res.json({success: true, messages: rows.map(row => ({

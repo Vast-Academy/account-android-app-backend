@@ -11,8 +11,21 @@ app.use(cors());
 app.use(bodyParser.json({ limit: '2mb' }));
 app.use(bodyParser.urlencoded({ extended: true, limit: '2mb' }));
 
-// Connect to MongoDB
-connectDB();
+// Warm connection on cold start without crashing lambda on transient errors
+connectDB().catch(() => {});
+
+// Ensure MongoDB connection is ready before serving API routes
+app.use('/api', async (req, res, next) => {
+  try {
+    await connectDB();
+    return next();
+  } catch (error) {
+    return res.status(503).json({
+      success: false,
+      message: 'Database temporarily unavailable',
+    });
+  }
+});
 
 // Routes
 app.use('/api/auth', require('./routes/auth'));
@@ -33,10 +46,10 @@ app.get('/', (req, res) => {
 // Error handling middleware
 app.use((err, req, res, next) => {
   console.error(err.stack);
-  res.status(500).json({
+  const statusCode = Number(err?.status || err?.statusCode) || 500;
+  res.status(statusCode).json({
     success: false,
-    message: 'Something went wrong!',
-    error: err.message
+    message: statusCode === 413 ? 'Payload too large' : (err?.message || 'Something went wrong!'),
   });
 });
 

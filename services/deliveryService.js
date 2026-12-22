@@ -73,7 +73,6 @@ async function advanceStatus(messageId, receiverId, status) {
   const existing = await Delivery.findOne({messageId, receiverId}).lean();
   if (!existing) throw fail(404, 'Delivery not found for this receiver');
 
-  const linkedMediaId = String(existing?.payload?.mediaId || '').trim();
   const update = {
     status,
     lastError: null,
@@ -81,7 +80,8 @@ async function advanceStatus(messageId, receiverId, status) {
     leaseUntil: null,
   };
   if (status === 'delivered') {
-    // Purge message content & media immediately on delivery; keep only a lightweight status stub for read receipts.
+    // Purge message text/payload on delivery; keep lightweight status stub for read receipts.
+    // MediaBlob deletion is owned exclusively by POST /api/media/:mediaId/ack (after local save) + 5-day TTL.
     update.messageText = '';
     update.payload = null;
     update.expiresAt = new Date(Date.now() + READ_STUB_TTL_MS);
@@ -92,17 +92,23 @@ async function advanceStatus(messageId, receiverId, status) {
     update.expiresAt = new Date(Date.now() + READ_STUB_TTL_MS);
   }
 
-  await Delivery.updateOne({messageId, receiverId, status: {$in: statusPredecessors[status]}}, {$set: update});
-  await Delivery.updateOne({messageId, receiverId, deliveredAt: null,
-    status: {$in: ['delivered', 'read']}}, {$set: {deliveredAt: now}});
-
-  if (linkedMediaId) {
-    await MediaBlob.deleteOne({mediaId: linkedMediaId, receiverId}).catch(() => {});
+  const updateRes = await Delivery.updateOne(
+    {messageId, receiverId, status: {$in: statusPredecessors[status]}},
+    {$set: update},
+  );
+  const statusChanged = Boolean(updateRes?.modifiedCount > 0);
+  if (statusChanged && !existing.deliveredAt) {
+    await Delivery.updateOne(
+      {messageId, receiverId, deliveredAt: null, status: {$in: ['delivered', 'read']}},
+      {$set: {deliveredAt: now}},
+    );
   }
 
-  const row = await Delivery.findOne({messageId, receiverId}).lean();
+  const row = statusChanged
+    ? await Delivery.findOne({messageId, receiverId}).lean()
+    : existing;
   if (!row) throw fail(404, 'Delivery not found for this receiver');
-  return row;
+  return {...row, _statusChanged: statusChanged};
 }
 
 function deliveryPayload(row) {

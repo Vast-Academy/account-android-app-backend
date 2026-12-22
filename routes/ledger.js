@@ -44,7 +44,7 @@ const normalizeEditHistoryJson = (value) => {
   return cleaned.length > 0 ? JSON.stringify(cleaned) : '';
 };
 
-const isMongoObjectId = value => /^[a-f\\d]{24}$/i.test(String(value || ''));
+const isMongoObjectId = value => /^[a-f\d]{24}$/i.test(String(value || ''));
 
 // POST /api/ledger/sync
 router.post('/sync', verifyToken, async (req, res) => {
@@ -96,27 +96,40 @@ router.post('/sync', verifyToken, async (req, res) => {
       });
     }
 
+    const peerLookup = String(peerUserId || '').trim();
+    const receiverSelect = 'firebaseUid fcmToken username displayName';
+    const senderPromise = User.findOne({ firebaseUid: String(sourceUserId) })
+      .select('displayName username mobile mobileNormalized')
+      .lean();
+
     // Step 1: Try username lookup first (new approach)
-    let receiver = await User.findOne({ username: peerUserId.toLowerCase() }).lean();
+    let receiver = await User.findOne({ username: peerLookup.toLowerCase() })
+      .select(receiverSelect)
+      .lean();
 
     // Step 2: Fallback to firebaseUid (for legacy queued events)
     if (!receiver) {
-      console.log('🔍 [LEDGER] Username lookup failed, trying firebaseUid:', peerUserId);
-      receiver = await User.findOne({ firebaseUid: String(peerUserId) }).lean();
+      console.log('🔍 [LEDGER] Username lookup failed, trying firebaseUid:', peerLookup);
+      receiver = await User.findOne({ firebaseUid: peerLookup })
+        .select(receiverSelect)
+        .lean();
     }
 
     // Step 3: Fallback to MongoDB _id (if valid ObjectID)
-    if (!receiver && isMongoObjectId(peerUserId)) {
-      console.log('🔍 [LEDGER] FirebaseUid lookup failed, trying MongoDB ID:', peerUserId);
+    if (!receiver && isMongoObjectId(peerLookup)) {
+      console.log('🔍 [LEDGER] FirebaseUid lookup failed, trying MongoDB ID:', peerLookup);
       try {
-        receiver = await User.findOne({ _id: String(peerUserId) }).lean();
+        receiver = await User.findOne({ _id: peerLookup })
+          .select(receiverSelect)
+          .lean();
       } catch (e) {
         console.log('🔍 [LEDGER] MongoDB ID lookup also failed');
       }
     }
 
     if (!receiver) {
-      console.error('❌ [LEDGER] Receiver not found:', peerUserId);
+      await senderPromise.catch(() => null);
+      console.error('❌ [LEDGER] Receiver not found:', peerLookup);
       return res.status(404).json({
         success: false,
         message: 'Receiver not found',
@@ -125,15 +138,14 @@ router.post('/sync', verifyToken, async (req, res) => {
 
     const receiverId = String(receiver.firebaseUid || '').trim();
     if (!receiverId) {
+      await senderPromise.catch(() => null);
       return res.status(404).json({
         success: false,
         message: 'Receiver not found',
       });
     }
 
-    const sender = await User.findOne({ firebaseUid: String(sourceUserId) })
-      .select('displayName username mobile mobileNormalized')
-      .lean();
+    const sender = await senderPromise;
 
     const senderTitle = String(sender?.displayName || sender?.username || 'Contact');
     const sourceUserPhone = String(

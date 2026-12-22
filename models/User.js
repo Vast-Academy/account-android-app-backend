@@ -158,22 +158,22 @@ const userSchema = new mongoose.Schema({
   }
 });
 
-// Enforce uniqueness only when username is a real string (not null/empty)
+// Enforce uniqueness only when username is a non-empty string
 userSchema.index(
   { username: 1 },
-  { unique: true, partialFilterExpression: { username: { $type: 'string', $ne: '' } } }
+  { unique: true, partialFilterExpression: { username: { $type: 'string', $gt: '' } } }
 );
 
 // Enforce uniqueness for active normalized phone values.
 userSchema.index(
   { mobileNormalized: 1 },
-  { unique: true, sparse: true, partialFilterExpression: { mobileNormalized: { $type: 'string', $ne: '' } } }
+  { unique: true, partialFilterExpression: { mobileNormalized: { $type: 'string', $gt: '' } } }
 );
 
 // Fast token ownership lookup for reassignment/detach flows.
 userSchema.index(
   { fcmToken: 1 },
-  { sparse: true, partialFilterExpression: { fcmToken: { $type: 'string', $ne: '' } } }
+  { partialFilterExpression: { fcmToken: { $type: 'string', $gt: '' } } }
 );
 
 module.exports = mongoose.model('User', userSchema);
