@@ -64,6 +64,7 @@ router.post('/sync', verifyToken, async (req, res) => {
       contactRecordId,
       editHistory,
       editHistoryJson,
+      parchiiData,
       mediaId,
       mediaMimeType,
     } = req.body || {};
@@ -181,6 +182,10 @@ router.post('/sync', verifyToken, async (req, res) => {
       syncMode: String(req.body?.syncMode || ''),
       mediaId: String(mediaId || '').trim(),
       mediaMimeType: String(mediaMimeType || '').trim(),
+      parchiiData:
+        typeof parchiiData === 'string' && parchiiData.trim().length <= 16000
+          ? parchiiData.trim()
+          : '',
     };
 
     const amountLabel = 'Rs ' + Number(amountValue).toLocaleString('en-IN');
