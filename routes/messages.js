@@ -23,21 +23,52 @@ router.post('/send', verifyToken, async (req, res) => {
       mediaMimeType = '',
       mediaDurationMs = 0,
       mediaSizeBytes = 0,
+      transactionRequestData = '',
     } = req.body || {};
-    const normalizedType = ['image', 'voice'].includes(String(messageType || '').toLowerCase())
+    const normalizedType = ['image', 'voice', 'parchii'].includes(
+      String(messageType || '').toLowerCase(),
+    )
       ? String(messageType).toLowerCase()
       : 'text';
     const cleanMediaId = typeof mediaId === 'string' ? mediaId.trim() : '';
+    const cleanTransactionRequestData =
+      typeof transactionRequestData === 'string' ? transactionRequestData.trim() : '';
     const rawText = typeof messageText === 'string' ? messageText.trim() : '';
     const resolvedText =
       rawText ||
-      (normalizedType === 'voice' ? 'Voice message' : normalizedType === 'image' ? 'Photo' : '');
+      (normalizedType === 'voice'
+        ? 'Voice message'
+        : normalizedType === 'image'
+          ? 'Photo'
+          : normalizedType === 'parchii'
+            ? 'Parchii'
+            : '');
+    const isMediaType = normalizedType === 'image' || normalizedType === 'voice';
+    const isValidParchiiData = (() => {
+      if (normalizedType !== 'parchii') return true;
+      if (!cleanTransactionRequestData || cleanTransactionRequestData.length > 16000) {
+        return false;
+      }
+      try {
+        const parsed = JSON.parse(cleanTransactionRequestData);
+        return Boolean(
+          parsed &&
+            typeof parsed === 'object' &&
+            parsed.kind === 'parchii' &&
+            Array.isArray(parsed.items) &&
+            parsed.items.length > 0,
+        );
+      } catch {
+        return false;
+      }
+    })();
 
     if (typeof messageId !== 'string' || !messageId.trim() || messageId.length > 250 ||
         typeof receiverId !== 'string' || receiverId === senderId ||
         conversationId !== [senderId, receiverId].sort().join('_') ||
         !resolvedText || resolvedText.length > 4000 ||
-        (normalizedType !== 'text' && !cleanMediaId) ||
+        (isMediaType && !cleanMediaId) ||
+        !isValidParchiiData ||
         !Number.isSafeInteger(Number(timestamp)) || Number(timestamp) <= 0) {
       throw fail(400, 'Invalid message identity, content or timestamp');
     }
@@ -55,13 +86,14 @@ router.post('/send', verifyToken, async (req, res) => {
       mediaMimeType: String(mediaMimeType || ''),
       mediaDurationMs: String(Number(mediaDurationMs) || 0),
       mediaSizeBytes: String(Number(mediaSizeBytes) || 0),
+      ...(cleanTransactionRequestData ? {transactionRequestData: cleanTransactionRequestData} : {}),
       timestamp: String(timestamp), senderName: sender?.displayName || sender?.username || 'Contact',
       senderPhone: String(sender?.mobileNormalized || sender?.mobile || ''),
       contactRecordId: String(req.body.contactRecordId || ''), eventId: messageId, notifVersion: 'v3',
     };
     const row = await acceptDelivery({messageId, conversationId, senderId, receiverId,
       messageText: payload.messageText, messageTimestamp: Number(timestamp), kind: 'chat',
-      contentKey: `${payload.messageType}:${cleanMediaId}`, payload});
+      contentKey: `${payload.messageType}:${cleanMediaId || (normalizedType === 'parchii' ? 'parchii' : '')}`, payload});
     const dispatch = {};
     // Await immediate dispatch; a separate durable worker owns retries.
     try {
@@ -204,6 +236,94 @@ router.post('/delete-for-everyone', verifyToken, async (req, res) => {
       eventId,
       deletedCount: cleanIds.length,
       status: dispatch.pushed ? 'pushed' : row.status,
+    });
+  } catch (error) { return respondError(res, error); }
+});
+router.post('/parchii-action', verifyToken, async (req, res) => {
+  try {
+    const senderId = String(req.user.uid);
+    const {
+      conversationId,
+      receiverId,
+      targetMessageId,
+      action,
+      messageText = '',
+      transactionRequestData = '',
+      confirmedAt = 0,
+      eventId: requestedEventId = '',
+    } = req.body || {};
+    const cleanAction = action === 'confirm' ? 'confirm' : action === 'edit' ? 'edit' : '';
+    const cleanTargetId = typeof targetMessageId === 'string' ? targetMessageId.trim() : '';
+    const cleanTransactionRequestData =
+      typeof transactionRequestData === 'string' ? transactionRequestData.trim() : '';
+    const cleanText = typeof messageText === 'string' ? messageText.trim() : '';
+
+    if (!cleanAction || !cleanTargetId || cleanTargetId.length > 250 ||
+        typeof receiverId !== 'string' || !receiverId || receiverId === senderId ||
+        conversationId !== [senderId, receiverId].sort().join('_')) {
+      throw fail(400, 'Invalid parchii action request');
+    }
+
+    if (cleanAction === 'edit') {
+      if (!cleanTransactionRequestData || cleanTransactionRequestData.length > 16000) {
+        throw fail(400, 'Invalid parchii slip payload');
+      }
+      let parsed = null;
+      try {
+        parsed = JSON.parse(cleanTransactionRequestData);
+      } catch {
+        parsed = null;
+      }
+      if (!parsed || typeof parsed !== 'object' || parsed.kind !== 'parchii' ||
+          !Array.isArray(parsed.items) || parsed.items.length === 0) {
+        throw fail(400, 'Invalid parchii slip payload');
+      }
+    }
+
+    const receiver = await User.findOne({firebaseUid: receiverId}).select('firebaseUid fcmToken').lean();
+    if (!receiver) throw fail(404, 'Receiver not found');
+
+    const eventId =
+      typeof requestedEventId === 'string' && requestedEventId.trim() && requestedEventId.length <= 250
+        ? requestedEventId.trim()
+        : `parchii_${cleanAction}_${randomUUID()}`;
+    const now = Date.now();
+    const resolvedConfirmedAt = Number(confirmedAt) > 0 ? Number(confirmedAt) : now;
+    const payload = {
+      type: 'parchii_action',
+      action: cleanAction,
+      eventId,
+      targetMessageId: cleanTargetId,
+      conversationId,
+      senderId,
+      receiverId,
+      messageText: cleanText || (cleanAction === 'confirm' ? 'Slip confirmed' : 'Slip updated'),
+      ...(cleanTransactionRequestData ? {transactionRequestData: cleanTransactionRequestData} : {}),
+      confirmedAt: String(resolvedConfirmedAt),
+      timestamp: String(now),
+      notifVersion: 'v3',
+    };
+    const row = await acceptDelivery({
+      messageId: eventId,
+      conversationId,
+      senderId,
+      receiverId,
+      messageText: payload.messageText,
+      messageTimestamp: now,
+      kind: 'chat',
+      contentKey: `parchii_action:${cleanAction}:${cleanTargetId}`,
+      payload,
+    });
+    const dispatch = {};
+    try {
+      await dispatchOne(eventId, {receiverToken: receiver.fcmToken || null, result: dispatch});
+    } catch (_) { /* inbox remains durable */ }
+    const status = dispatch.pushed ? 'pushed' : row.status;
+    return res.json({
+      success: true,
+      eventId,
+      status,
+      queued: !['delivered', 'read'].includes(status),
     });
   } catch (error) { return respondError(res, error); }
 });
